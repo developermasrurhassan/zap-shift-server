@@ -83,6 +83,18 @@ async function run() {
       }
     }
 
+    const verifyAdmin = async (req, res, next) => {
+      const email = req.user.email;
+      const user = await usersCollection.findOne({ email });
+      if (user && user.role === 'admin') {
+        next();
+      } else {
+        res.status(403).json({
+          success: false,
+          message: 'unauthorized access'
+        });
+      }
+    }
     // ==================== ROUTES ====================
 
     app.get('/', (req, res) => {
@@ -138,6 +150,51 @@ async function run() {
         res.status(500).json({
           success: false,
           message: 'Internal server error',
+          error: error.message
+        });
+      }
+    });
+
+    app.patch('/users/:uid', verifyFBToken, async (req, res) => {
+      try {
+        const { uid } = req.params;
+        const updateData = req.body;
+
+        // Remove fields that shouldn't be updated
+        delete updateData._id;
+        delete updateData.uid;
+        delete updateData.createdAt;
+
+        const result = await usersCollection.updateOne(
+          { uid: uid },
+          {
+            $set: {
+              ...updateData,
+              updatedAt: new Date().toISOString()
+            }
+          }
+        );
+
+        if (result.matchedCount === 1) {
+          // Fetch the updated user
+          const updatedUser = await usersCollection.findOne({ uid: uid });
+
+          res.json({
+            success: true,
+            message: 'User updated successfully',
+            data: updatedUser,
+            modifiedCount: result.modifiedCount
+          });
+        } else {
+          res.status(404).json({
+            success: false,
+            message: 'User not found'
+          });
+        }
+      } catch (error) {
+        console.error("❌ Error updating user:", error);
+        res.status(500).json({
+          success: false,
           error: error.message
         });
       }
@@ -812,6 +869,9 @@ async function run() {
       }
     });
 
+
+
+
     // ==================== RIDER MANAGEMENT ENDPOINTS ====================
 
     // POST /riders - Apply to become a rider
@@ -909,7 +969,7 @@ async function run() {
     });
 
     // GET /riders - Get riders with optional status filter
-    app.get('/riders', verifyFBToken, async (req, res) => {
+    app.get('/riders', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { status } = req.query;
         const { uid, email } = req.user;
@@ -952,7 +1012,7 @@ async function run() {
     });
 
     // GET /riders/:id - Get single rider
-    app.get('/riders/:id', verifyFBToken, async (req, res) => {
+    app.get('/riders/:id', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
         const { uid, email } = req.user;
@@ -987,7 +1047,7 @@ async function run() {
     });
 
     // PATCH /riders/:id - Update rider status
-    app.patch('/riders/:id', verifyFBToken, async (req, res) => {
+    app.patch('/riders/:id', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
         const { status, adminNotes } = req.body;
@@ -1074,7 +1134,7 @@ async function run() {
     });
 
     // DELETE /riders/:id - Delete rider
-    app.delete('/riders/:id', verifyFBToken, async (req, res) => {
+    app.delete('/riders/:id', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
         const { uid, email } = req.user;
@@ -1131,7 +1191,7 @@ async function run() {
     });
 
     // GET /riders/stats - Get rider statistics
-    app.get('/riders/stats', verifyFBToken, async (req, res) => {
+    app.get('/riders/stats', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { uid } = req.user;
 
@@ -1188,7 +1248,7 @@ async function run() {
     });
 
     // PATCH /riders/:id/verify-documents - Verify rider documents
-    app.patch('/riders/:id/verify-documents', verifyFBToken, async (req, res) => {
+    app.patch('/riders/:id/verify-documents', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
         const { documentsVerified, backgroundCheck } = req.body;
@@ -1253,6 +1313,98 @@ async function run() {
           success: false,
           error: error.message
         });
+      }
+    });
+
+
+    // ===============ADMIN PANEL CODE==================
+
+    // Get user role
+    app.get('/users/role', verifyFBToken, async (req, res) => {
+      try {
+        const { email } = req.query;
+        const user = await usersCollection.findOne({ email });
+        res.json({ role: user?.role || 'user' });
+      } catch (error) {
+        res.status(500).json({ error: error.message });
+      }
+    });
+
+    // Get all users (admin only)
+    // Get all users (admin only) - Updated to search both name and email
+    app.get('/users', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const { search } = req.query;
+
+        let query = {};
+        if (search) {
+          query = {
+            $or: [
+              { name: { $regex: search, $options: 'i' } },
+              { email: { $regex: search, $options: 'i' } }
+            ]
+          };
+        }
+
+        const users = await usersCollection.find(query).toArray();
+        res.json({ data: users });
+      } catch (error) {
+        res.status(500).json({ error: error.message });
+      }
+    });
+
+    // Make user admin
+    app.patch('/users/make-admin/:id', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+
+        const result = await usersCollection.updateOne(
+          { _id: new ObjectId(id) },
+          { $set: { role: 'admin' } }
+        );
+
+        if (result.modifiedCount === 1) {
+          res.json({ success: true, message: 'User promoted to admin' });
+        } else {
+          res.status(400).json({ success: false, message: 'Failed to update user' });
+        }
+      } catch (error) {
+        res.status(500).json({ error: error.message });
+      }
+    });
+
+    // Get admin stats
+    app.get('/admin/stats', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const [totalUsers, totalRiders, totalParcels, pendingRiders, activeRiders, inactiveRiders, rejectedRiders] = await Promise.all([
+          usersCollection.countDocuments(),
+          ridersCollection.countDocuments(),
+          parcelsCollection.countDocuments(),
+          ridersCollection.countDocuments({ status: 'pending' }),
+          ridersCollection.countDocuments({ status: 'active' }),
+          ridersCollection.countDocuments({ status: 'inactive' }),
+          ridersCollection.countDocuments({ status: 'rejected' })
+        ]);
+
+        // Calculate total revenue from payment history
+        const paymentHistory = await paymentHistoryCollection.find({}).toArray();
+        const totalRevenue = paymentHistory.reduce((sum, payment) => sum + (payment.amount || 0), 0);
+
+        res.json({
+          success: true,
+          data: {
+            totalUsers,
+            totalRiders,
+            totalParcels,
+            totalRevenue,
+            pendingRiders,
+            activeRiders,
+            inactiveRiders,
+            rejectedRiders
+          }
+        });
+      } catch (error) {
+        res.status(500).json({ error: error.message });
       }
     });
 
