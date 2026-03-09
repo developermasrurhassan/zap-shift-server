@@ -12,7 +12,8 @@ const admin = require("firebase-admin");
 app.use(cors());
 app.use(express.json());
 
-const serviceAccount = require("./firebase-adminsdk.json");
+const decodedKey = Buffer.from(process.env.FB_SERVICE_KEY, 'base64').toString('utf-8');
+const serviceAccount = JSON.parse(decodedKey); // ✅ Parse the JSON string
 
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount)
