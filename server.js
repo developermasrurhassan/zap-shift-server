@@ -1,3 +1,4 @@
+// server.js
 const express = require('express');
 const app = express();
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
@@ -40,13 +41,14 @@ async function run() {
     const paymentHistoryCollection = database.collection("payment_history");
 
     // Create indexes for riders collection
-    ridersCollection.createIndex({ userId: 1 }, { unique: true });
-    ridersCollection.createIndex({ status: 1 });
-    ridersCollection.createIndex({ drivingLicense: 1 }, { unique: true });
-    ridersCollection.createIndex({ nid: 1 }, { unique: true });
-    ridersCollection.createIndex({ bikeRegistration: 1 }, { unique: true });
-    ridersCollection.createIndex({ region: 1 });
-    ridersCollection.createIndex({ appliedAt: -1 });
+    await ridersCollection.createIndex({ userId: 1 }, { unique: true });
+    await ridersCollection.createIndex({ status: 1 });
+    await ridersCollection.createIndex({ drivingLicense: 1 }, { unique: true });
+    await ridersCollection.createIndex({ nid: 1 }, { unique: true });
+    await ridersCollection.createIndex({ bikeRegistration: 1 }, { unique: true });
+    await ridersCollection.createIndex({ region: 1 });
+    await ridersCollection.createIndex({ appliedAt: -1 });
+    await ridersCollection.createIndex({ district: 1 });
 
     //custom middleware
     const verifyFBToken = async (req, res, next) => {
@@ -68,7 +70,7 @@ async function run() {
         });
       }
 
-      //verify token\
+      //verify token
       try {
         const decodedToken = await admin.auth().verifyIdToken(token);
         console.log('decodedToken', decodedToken);
@@ -95,6 +97,7 @@ async function run() {
         });
       }
     }
+
     // ==================== ROUTES ====================
 
     app.get('/', (req, res) => {
@@ -104,47 +107,75 @@ async function run() {
       });
     });
 
-    app.post('/users', async (req, res) => {
+    // GET /user - Get current user data
+    app.get('/user', verifyFBToken, async (req, res) => {
       try {
-        const userData = req.body;
-        const { email } = userData;
+        const { email } = req.user;
+        console.log('📋 Fetching user data for:', email);
+        const user = await usersCollection.findOne({ email });
 
-        console.log("📝 Creating user with data:", userData);
-
-        // Check if user already exists
-        const userExists = await usersCollection.findOne({ email });
-
-        if (userExists) {
-          return res.status(400).json({
+        if (!user) {
+          return res.status(404).json({
             success: false,
-            message: 'User already exists'
+            message: 'User not found'
           });
         }
 
-        // Add timestamps
+        res.json({
+          success: true,
+          data: user
+        });
+      } catch (error) {
+        console.error("❌ Error fetching user:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // POST /users - Create a new user (or return existing)
+    app.post('/users', async (req, res) => {
+      try {
+        const userData = req.body;
+        const { email, uid } = userData;
+
+        console.log("📝 Creating/finding user with data:", userData);
+
+        const existingUser = await usersCollection.findOne({
+          $or: [
+            { email: email },
+            { uid: uid }
+          ]
+        });
+
+        if (existingUser) {
+          console.log("✅ User already exists:", existingUser._id);
+          return res.status(200).json({
+            success: true,
+            message: 'User already exists',
+            data: existingUser
+          });
+        }
+
         const finalUserData = {
           ...userData,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         };
 
-        // Insert user into database
         const result = await usersCollection.insertOne(finalUserData);
-
-        // Get the inserted user
         const insertedUser = {
           _id: result.insertedId,
           ...finalUserData
         };
 
         console.log("✅ User created successfully:", insertedUser._id);
-
         res.status(201).json({
           success: true,
           message: 'User created successfully',
           data: insertedUser
         });
-
       } catch (error) {
         console.error("❌ Error creating user:", error);
         res.status(500).json({
@@ -160,7 +191,6 @@ async function run() {
         const { uid } = req.params;
         const updateData = req.body;
 
-        // Remove fields that shouldn't be updated
         delete updateData._id;
         delete updateData.uid;
         delete updateData.createdAt;
@@ -176,9 +206,7 @@ async function run() {
         );
 
         if (result.matchedCount === 1) {
-          // Fetch the updated user
           const updatedUser = await usersCollection.findOne({ uid: uid });
-
           res.json({
             success: true,
             message: 'User updated successfully',
@@ -204,7 +232,6 @@ async function run() {
     app.get('/parcels', async (req, res) => {
       try {
         const { email } = req.query;
-
         if (!email) {
           return res.json({
             success: false,
@@ -260,7 +287,12 @@ async function run() {
           paymentStatus: parcelData.paymentStatus || 'pending',
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-          status: 'pending'
+          status: 'pending',
+          statusHistory: [{
+            status: 'pending',
+            timestamp: new Date().toISOString(),
+            note: 'Parcel created'
+          }]
         };
 
         const result = await parcelsCollection.insertOne(finalParcelData);
@@ -310,6 +342,14 @@ async function run() {
 
         if (paymentStatus === 'paid') {
           updateData.paidAt = paidAt || new Date().toISOString();
+          updateData.status = 'confirmed';
+          updateData.$push = {
+            statusHistory: {
+              status: 'confirmed',
+              timestamp: new Date().toISOString(),
+              note: 'Payment confirmed'
+            }
+          };
         }
 
         const result = await parcelsCollection.updateOne(
@@ -319,7 +359,6 @@ async function run() {
 
         if (result.modifiedCount === 1) {
           const updatedParcel = await parcelsCollection.findOne({ _id: new ObjectId(id) });
-
           res.json({
             success: true,
             message: 'Payment status updated successfully',
@@ -343,7 +382,7 @@ async function run() {
     app.patch('/parcels/:id/cancel', async (req, res) => {
       try {
         const { id } = req.params;
-        const { email } = req.body; // Remove status from body
+        const { email } = req.body;
 
         const parcel = await parcelsCollection.findOne({
           _id: new ObjectId(id)
@@ -356,30 +395,16 @@ async function run() {
           });
         }
 
-        // DEBUG: Log what's in the parcel and what email we're checking
-        console.log('🔍 [DEBUG] Cancel check:', {
-          parcelId: id,
-          userEmail: parcel.userEmail,
-          senderEmail: parcel.senderEmail,
-          requestEmail: email,
-          status: parcel.status,
-          paymentStatus: parcel.paymentStatus
-        });
-
-        // FIXED: Accept ANY of these email fields
         const allowedEmails = [
           parcel.userEmail,
           parcel.senderEmail,
-          parcel.receiverEmail // Also check receiver email
-        ].filter(e => e && e !== 'anonymous' && e !== 'anonymous@example.com'); // Filter out placeholder emails
-
-        console.log('📧 [DEBUG] Allowed emails:', allowedEmails);
+          parcel.receiverEmail
+        ].filter(e => e && e !== 'anonymous' && e !== 'anonymous@example.com');
 
         if (!allowedEmails.includes(email)) {
-          console.log('❌ [DEBUG] Email not authorized:', email);
           return res.status(403).json({
             success: false,
-            message: `Unauthorized to cancel this parcel. Your email: ${email}, Parcel emails: ${allowedEmails.join(', ')}`
+            message: `Unauthorized to cancel this parcel.`
           });
         }
 
@@ -400,7 +425,15 @@ async function run() {
         const updateData = {
           status: 'cancelled',
           updatedAt: new Date().toISOString(),
-          cancelledAt: new Date().toISOString() // Always use server time
+          cancelledAt: new Date().toISOString()
+        };
+
+        updateData.$push = {
+          statusHistory: {
+            status: 'cancelled',
+            timestamp: new Date().toISOString(),
+            note: 'Parcel cancelled by user'
+          }
         };
 
         const result = await parcelsCollection.updateOne(
@@ -410,13 +443,6 @@ async function run() {
 
         if (result.modifiedCount === 1) {
           const updatedParcel = await parcelsCollection.findOne({ _id: new ObjectId(id) });
-
-          console.log('✅ [DEBUG] Parcel cancelled:', {
-            parcelId: id,
-            trackingId: updatedParcel.trackingId,
-            status: updatedParcel.status
-          });
-
           res.json({
             success: true,
             message: 'Parcel cancelled successfully',
@@ -453,30 +479,16 @@ async function run() {
           });
         }
 
-        // DEBUG: Log what's in the parcel and what email we're checking
-        console.log('🔍 [DEBUG] Delete check:', {
-          parcelId: id,
-          userEmail: parcel.userEmail,
-          senderEmail: parcel.senderEmail,
-          requestEmail: email,
-          status: parcel.status,
-          trackingId: parcel.trackingId
-        });
-
-        // FIXED: Accept ANY of these email fields
         const allowedEmails = [
           parcel.userEmail,
           parcel.senderEmail,
           parcel.receiverEmail
         ].filter(e => e && e !== 'anonymous' && e !== 'anonymous@example.com');
 
-        console.log('📧 [DEBUG] Allowed emails for delete:', allowedEmails);
-
         if (!allowedEmails.includes(email)) {
-          console.log('❌ [DEBUG] Email not authorized for delete:', email);
           return res.status(403).json({
             success: false,
-            message: `Unauthorized to delete this parcel. Your email: ${email}, Parcel emails: ${allowedEmails.join(', ')}`
+            message: `Unauthorized to delete this parcel.`
           });
         }
 
@@ -492,11 +504,6 @@ async function run() {
         });
 
         if (result.deletedCount === 1) {
-          console.log('🗑️ [DEBUG] Parcel deleted:', {
-            parcelId: id,
-            trackingId: parcel.trackingId
-          });
-
           res.json({
             success: true,
             message: 'Parcel deleted successfully',
@@ -520,11 +527,12 @@ async function run() {
       }
     });
 
-    // PATCH /parcels/:id/status - Update parcel status (admin use)
-    app.patch('/parcels/:id/status', async (req, res) => {
+    // PATCH /parcels/:id/status - Update parcel status
+    app.patch('/parcels/:id/status', verifyFBToken, async (req, res) => {
       try {
         const { id } = req.params;
-        const { status } = req.body;
+        const { status, notes } = req.body;
+        const { email, uid } = req.user;
 
         const parcel = await parcelsCollection.findOne({
           _id: new ObjectId(id)
@@ -537,9 +545,28 @@ async function run() {
           });
         }
 
+        const isAdmin = await usersCollection.findOne({ email, role: 'admin' });
+        const isAssignedRider = parcel.assignedRiderId === uid;
+
+        if (!isAdmin && !isAssignedRider) {
+          return res.status(403).json({
+            success: false,
+            message: 'Unauthorized to update this parcel'
+          });
+        }
+
         const updateData = {
           status: status,
           updatedAt: new Date().toISOString()
+        };
+
+        updateData.$push = {
+          statusHistory: {
+            status,
+            timestamp: new Date().toISOString(),
+            note: notes || `Status updated to ${status}`,
+            updatedBy: email
+          }
         };
 
         const result = await parcelsCollection.updateOne(
@@ -549,7 +576,6 @@ async function run() {
 
         if (result.modifiedCount === 1) {
           const updatedParcel = await parcelsCollection.findOne({ _id: new ObjectId(id) });
-
           res.json({
             success: true,
             message: 'Parcel status updated successfully',
@@ -570,7 +596,7 @@ async function run() {
       }
     });
 
-    // Add this route to your server.js after the GET /parcels route
+    // GET /parcels/:id - Get single parcel
     app.get('/parcels/:id', async (req, res) => {
       try {
         const { id } = req.params;
@@ -629,13 +655,6 @@ async function run() {
       try {
         const { amountInCents, parcelId, userEmail } = req.body;
 
-        console.log('💰 Creating payment intent:', {
-          amountInCents,
-          parcelId,
-          userEmail
-        });
-
-        // Validate required fields
         if (!amountInCents || !parcelId || !userEmail) {
           return res.status(400).json({
             success: false,
@@ -643,7 +662,6 @@ async function run() {
           });
         }
 
-        // Get parcel details for metadata
         const parcel = await parcelsCollection.findOne({
           _id: new ObjectId(parcelId)
         });
@@ -655,11 +673,10 @@ async function run() {
           });
         }
 
-        // Create payment intent with metadata
         const paymentIntent = await stripe.paymentIntents.create({
           amount: amountInCents,
           currency: "usd",
-          payment_method_types: ["card"], // Fixed typo
+          payment_method_types: ["card"],
           metadata: {
             parcelId: parcelId,
             trackingId: parcel.trackingId,
@@ -667,9 +684,6 @@ async function run() {
             parcelName: parcel.parcelName
           }
         });
-
-        console.log('✅ Payment Intent created:', paymentIntent.id);
-        console.log('🔑 Client Secret:', paymentIntent.client_secret);
 
         res.json({
           success: true,
@@ -699,14 +713,12 @@ async function run() {
           });
         }
 
-        // Get all payment history for this user, latest first
         const payments = await paymentHistoryCollection.find({
           userEmail: email
         })
-          .sort({ transactionDate: -1 }) // -1 = descending (newest first)
+          .sort({ transactionDate: -1 })
           .toArray();
 
-        // For each payment, get parcel details
         const paymentsWithDetails = await Promise.all(
           payments.map(async (payment) => {
             let parcelDetails = null;
@@ -746,7 +758,7 @@ async function run() {
       }
     });
 
-    // GET /payment-history/:paymentId - Get single payment record
+    // GET /payment-history/:id - Get single payment record
     app.get('/payment-history/:id', async (req, res) => {
       try {
         const { id } = req.params;
@@ -785,13 +797,6 @@ async function run() {
           paymentMethod = 'card'
         } = req.body;
 
-        console.log('✅ Confirm payment request:', {
-          paymentIntentId,
-          parcelId,
-          userEmail
-        });
-
-        // 1. Verify payment with Stripe
         const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
 
         if (paymentIntent.status !== 'succeeded') {
@@ -801,7 +806,6 @@ async function run() {
           });
         }
 
-        // 2. Get parcel details
         const parcel = await parcelsCollection.findOne({
           _id: new ObjectId(parcelId)
         });
@@ -813,7 +817,6 @@ async function run() {
           });
         }
 
-        // 3. Update parcel payment status
         const updateResult = await parcelsCollection.updateOne(
           { _id: new ObjectId(parcelId) },
           {
@@ -826,13 +829,12 @@ async function run() {
           }
         );
 
-        // 4. Create payment history record
         const paymentHistoryData = {
           paymentIntentId: paymentIntentId,
           parcelId: parcelId,
           userEmail: userEmail,
           trackingId: parcel.trackingId,
-          amount: paymentIntent.amount / 100, // Convert cents to dollars
+          amount: paymentIntent.amount / 100,
           paymentMethod: paymentMethod,
           status: 'success',
           stripePaymentId: paymentIntentId,
@@ -845,11 +847,6 @@ async function run() {
         };
 
         const historyResult = await paymentHistoryCollection.insertOne(paymentHistoryData);
-
-        console.log('✅ Payment confirmed and records updated:', {
-          parcelUpdated: updateResult.modifiedCount,
-          historyId: historyResult.insertedId
-        });
 
         res.json({
           success: true,
@@ -869,20 +866,301 @@ async function run() {
       }
     });
 
+    // ==================== ADMIN PARCEL MANAGEMENT ENDPOINTS ====================
 
+    // GET /admin/parcels - Get all parcels with filters (admin only)
+    app.get('/admin/parcels', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const { status, search, district, paymentMethod } = req.query;
 
+        let query = {};
+
+        if (status && status !== 'all') {
+          query.status = status;
+        }
+
+        if (district && district !== 'all') {
+          query.receiverDistrict = district;
+        }
+
+        if (paymentMethod && paymentMethod !== 'all') {
+          query.paymentMethod = paymentMethod;
+        }
+
+        if (search) {
+          query.$or = [
+            { trackingId: { $regex: search, $options: 'i' } },
+            { parcelName: { $regex: search, $options: 'i' } },
+            { receiverName: { $regex: search, $options: 'i' } },
+            { senderName: { $regex: search, $options: 'i' } }
+          ];
+        }
+
+        const parcels = await parcelsCollection.find(query)
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        const parcelsWithRiderDetails = await Promise.all(
+          parcels.map(async (parcel) => {
+            if (parcel.assignedRiderId) {
+              try {
+                const rider = await ridersCollection.findOne({
+                  $or: [
+                    { userId: parcel.assignedRiderId },
+                    { _id: new ObjectId(parcel.assignedRiderId) }
+                  ]
+                });
+                return {
+                  ...parcel,
+                  riderDetails: rider ? {
+                    name: rider.name,
+                    phone: rider.phone,
+                    email: rider.email,
+                    id: rider._id,
+                    status: rider.status
+                  } : null
+                };
+              } catch (err) {
+                console.error('Error fetching rider:', err);
+                return parcel;
+              }
+            }
+            return parcel;
+          })
+        );
+
+        res.json({
+          success: true,
+          count: parcelsWithRiderDetails.length,
+          data: parcelsWithRiderDetails
+        });
+      } catch (error) {
+        console.error("❌ Error fetching admin parcels:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message,
+          stack: error.stack
+        });
+      }
+    });
+
+    // GET /admin/districts - Get all districts for filtering (admin only)
+    app.get('/admin/districts', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const districts = await parcelsCollection.distinct('receiverDistrict');
+        res.json({
+          success: true,
+          data: districts.filter(d => d).sort()
+        });
+      } catch (error) {
+        console.error("❌ Error fetching districts:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // PATCH /admin/parcels/:id/assign-rider - Assign rider to parcel (admin only)
+    app.patch('/admin/parcels/:id/assign-rider', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { riderId } = req.body;
+
+        if (!riderId) {
+          return res.status(400).json({
+            success: false,
+            message: 'riderId is required'
+          });
+        }
+
+        const parcel = await parcelsCollection.findOne({
+          _id: new ObjectId(id)
+        });
+
+        if (!parcel) {
+          return res.status(404).json({
+            success: false,
+            message: 'Parcel not found'
+          });
+        }
+
+        let rider = null;
+
+        try {
+          rider = await ridersCollection.findOne({ _id: new ObjectId(riderId) });
+        } catch (e) {
+          console.log('Not a valid ObjectId, trying string comparison');
+        }
+
+        if (!rider) {
+          rider = await ridersCollection.findOne({ userId: riderId });
+        }
+
+        if (!rider) {
+          rider = await ridersCollection.findOne({ _id: riderId });
+        }
+
+        if (!rider) {
+          return res.status(404).json({
+            success: false,
+            message: 'Rider not found'
+          });
+        }
+
+        if (rider.status !== 'active') {
+          return res.status(400).json({
+            success: false,
+            message: `Rider is not active. Current status: ${rider.status}`
+          });
+        }
+
+        const existingAssignment = await parcelsCollection.findOne({
+          _id: { $ne: new ObjectId(id) },
+          $or: [
+            { assignedRiderId: rider.userId || rider._id.toString() },
+            { assignedRiderId: rider._id.toString() }
+          ],
+          status: { $in: ['assigned', 'picked-up', 'in-transit', 'out-for-delivery'] }
+        });
+
+        if (existingAssignment) {
+          return res.status(400).json({
+            success: false,
+            message: 'Rider is already assigned to another active parcel'
+          });
+        }
+
+        const riderIdToStore = rider.userId || rider._id.toString();
+
+        const result = await parcelsCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              assignedRiderId: riderIdToStore,
+              assignedRiderName: rider.name,
+              assignedRiderPhone: rider.phone,
+              assignedRiderEmail: rider.email,
+              status: 'assigned',
+              updatedAt: new Date().toISOString(),
+              assignedAt: new Date().toISOString()
+            },
+            $push: {
+              statusHistory: {
+                status: 'assigned',
+                timestamp: new Date().toISOString(),
+                note: `Assigned to rider: ${rider.name}`,
+                updatedBy: req.user.email
+              }
+            }
+          }
+        );
+
+        if (result.modifiedCount === 1) {
+          const updatedParcel = await parcelsCollection.findOne({ _id: new ObjectId(id) });
+          res.json({
+            success: true,
+            message: 'Rider assigned successfully',
+            data: updatedParcel
+          });
+        } else {
+          res.status(400).json({
+            success: false,
+            message: 'Failed to assign rider'
+          });
+        }
+      } catch (error) {
+        console.error("❌ Error assigning rider:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // PATCH /admin/parcels/:id/status - Update parcel status (admin only)
+    app.patch('/admin/parcels/:id/status', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { status, notes } = req.body;
+
+        const validStatuses = ['pending', 'confirmed', 'assigned', 'picked-up', 'in-transit', 'out-for-delivery', 'delivered', 'failed', 'cancelled'];
+
+        if (!validStatuses.includes(status)) {
+          return res.status(400).json({
+            success: false,
+            message: 'Invalid status'
+          });
+        }
+
+        const parcel = await parcelsCollection.findOne({
+          _id: new ObjectId(id)
+        });
+
+        if (!parcel) {
+          return res.status(404).json({
+            success: false,
+            message: 'Parcel not found'
+          });
+        }
+
+        const updateData = {
+          status,
+          updatedAt: new Date().toISOString()
+        };
+
+        if (status === 'confirmed') updateData.confirmedAt = new Date().toISOString();
+        if (status === 'picked-up') updateData.pickedUpAt = new Date().toISOString();
+        if (status === 'in-transit') updateData.inTransitAt = new Date().toISOString();
+        if (status === 'out-for-delivery') updateData.outForDeliveryAt = new Date().toISOString();
+        if (status === 'delivered') updateData.deliveredAt = new Date().toISOString();
+        if (status === 'failed') updateData.failedAt = new Date().toISOString();
+        if (status === 'cancelled') updateData.cancelledAt = new Date().toISOString();
+
+        updateData.$push = {
+          statusHistory: {
+            status,
+            timestamp: new Date().toISOString(),
+            note: notes || `Status updated to ${status}`,
+            updatedBy: req.user.email
+          }
+        };
+
+        const result = await parcelsCollection.updateOne(
+          { _id: new ObjectId(id) },
+          { $set: updateData }
+        );
+
+        if (result.modifiedCount === 1) {
+          const updatedParcel = await parcelsCollection.findOne({ _id: new ObjectId(id) });
+          res.json({
+            success: true,
+            message: 'Parcel status updated successfully',
+            data: updatedParcel
+          });
+        } else {
+          res.status(400).json({
+            success: false,
+            message: 'Failed to update parcel status'
+          });
+        }
+      } catch (error) {
+        console.error("❌ Error updating parcel status:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
 
     // ==================== RIDER MANAGEMENT ENDPOINTS ====================
 
-    // POST /riders - Apply to become a rider
+    // POST /riders - Apply to become a rider (any authenticated user)
     app.post('/riders', verifyFBToken, async (req, res) => {
       try {
         const riderData = req.body;
-        const { uid, email, name } = req.user; // From Firebase token
+        const { uid, email, name } = req.user;
 
-        console.log("📝 Creating rider application for:", { uid, email, name });
-
-        // Check if user already has a rider application
         const existingRider = await ridersCollection.findOne({ userId: uid });
 
         if (existingRider) {
@@ -892,7 +1170,6 @@ async function run() {
           });
         }
 
-        // Check for duplicate documents
         const duplicateLicense = await ridersCollection.findOne({
           drivingLicense: riderData.drivingLicense
         });
@@ -926,7 +1203,6 @@ async function run() {
           });
         }
 
-        // Create rider application
         const finalRiderData = {
           ...riderData,
           userId: uid,
@@ -939,25 +1215,22 @@ async function run() {
           updatedAt: new Date().toISOString(),
           documentsVerified: false,
           backgroundCheck: false,
-          adminNotes: ''
+          adminNotes: '',
+          currentDeliveries: 0,
+          totalDeliveries: 0
         };
 
         const result = await ridersCollection.insertOne(finalRiderData);
-
-        // Get the inserted rider
         const insertedRider = {
           _id: result.insertedId,
           ...finalRiderData
         };
-
-        console.log("✅ Rider application created:", insertedRider._id);
 
         res.status(201).json({
           success: true,
           message: 'Rider application submitted successfully',
           data: insertedRider
         });
-
       } catch (error) {
         console.error("❌ Error creating rider application:", error);
         res.status(500).json({
@@ -968,40 +1241,73 @@ async function run() {
       }
     });
 
-    // GET /riders - Get riders with optional status filter
+    // GET /riders/my-application - Get current user's rider application (user level)
+    app.get('/riders/my-application', verifyFBToken, async (req, res) => {
+      try {
+        const { uid } = req.user;
+        const rider = await ridersCollection.findOne({ userId: uid });
+        res.json({
+          success: true,
+          data: rider || null
+        });
+      } catch (error) {
+        console.error("❌ Error fetching my rider application:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // GET /riders - Get all riders with filters (admin only)
     app.get('/riders', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
-        const { status } = req.query;
-        const { uid, email } = req.user;
+        const { status, district, region, type } = req.query;
 
-        console.log("📋 Fetching riders for:", { uid, email });
-
-        // Build query
         let query = {};
 
-        // Filter by status if provided
-        if (status) {
+        if (type === 'available') {
+          query.status = 'active';
+        } else if (status && status !== 'all') {
           query.status = status;
         }
 
-        // If user wants to see their own application
-        if (status === 'my-application') {
-          query.userId = uid;
-          delete query.status;
+        if (district && district !== 'all') {
+          query.district = district;
+        }
+
+        if (region) {
+          query.region = region;
         }
 
         const riders = await ridersCollection.find(query)
           .sort({ appliedAt: -1 })
           .toArray();
 
-        console.log(`✅ Found ${riders.length} riders`);
+        const ridersWithDeliveryCount = await Promise.all(
+          riders.map(async (rider) => {
+            const riderId = rider.userId || rider._id.toString();
+
+            const activeDeliveries = await parcelsCollection.countDocuments({
+              $or: [
+                { assignedRiderId: riderId },
+                { assignedRiderId: rider._id.toString() }
+              ],
+              status: { $in: ['assigned', 'picked-up', 'in-transit', 'out-for-delivery'] }
+            });
+
+            return {
+              ...rider,
+              activeDeliveries
+            };
+          })
+        );
 
         res.json({
           success: true,
           count: riders.length,
-          data: riders
+          data: ridersWithDeliveryCount
         });
-
       } catch (error) {
         console.error("❌ Error fetching riders:", error);
         res.status(500).json({
@@ -1011,17 +1317,22 @@ async function run() {
       }
     });
 
-    // GET /riders/:id - Get single rider
+    // GET /riders/:id - Get single rider (admin only)
     app.get('/riders/:id', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
-        const { uid, email } = req.user;
 
-        console.log("🔍 Fetching rider:", { riderId: id, user: email });
+        let rider = null;
 
-        const rider = await ridersCollection.findOne({
-          _id: new ObjectId(id)
-        });
+        try {
+          rider = await ridersCollection.findOne({ _id: new ObjectId(id) });
+        } catch (e) {
+          console.log('Not a valid ObjectId');
+        }
+
+        if (!rider) {
+          rider = await ridersCollection.findOne({ userId: id });
+        }
 
         if (!rider) {
           return res.status(404).json({
@@ -1030,13 +1341,32 @@ async function run() {
           });
         }
 
-        console.log("✅ Rider found:", rider._id);
+        const riderId = rider.userId || rider._id.toString();
+
+        const activeDeliveries = await parcelsCollection.find({
+          $or: [
+            { assignedRiderId: riderId },
+            { assignedRiderId: rider._id.toString() }
+          ],
+          status: { $in: ['assigned', 'picked-up', 'in-transit', 'out-for-delivery'] }
+        }).toArray();
+
+        const deliveryHistory = await parcelsCollection.find({
+          $or: [
+            { assignedRiderId: riderId },
+            { assignedRiderId: rider._id.toString() }
+          ],
+          status: { $in: ['delivered', 'failed', 'cancelled'] }
+        }).sort({ updatedAt: -1 }).limit(10).toArray();
 
         res.json({
           success: true,
-          data: rider
+          data: {
+            ...rider,
+            activeDeliveries,
+            deliveryHistory
+          }
         });
-
       } catch (error) {
         console.error("❌ Error fetching rider:", error);
         res.status(500).json({
@@ -1046,19 +1376,23 @@ async function run() {
       }
     });
 
-    // PATCH /riders/:id - Update rider status
+    // PATCH /riders/:id - Update rider status (admin only)
     app.patch('/riders/:id', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
         const { status, adminNotes } = req.body;
-        const { uid, email } = req.user;
+        const { email } = req.user;
 
-        console.log("🔄 Updating rider status:", { riderId: id, status, user: email });
+        let rider = null;
+        try {
+          rider = await ridersCollection.findOne({ _id: new ObjectId(id) });
+        } catch (e) {
+          console.log('Not a valid ObjectId');
+        }
 
-        // Check if rider exists
-        const rider = await ridersCollection.findOne({
-          _id: new ObjectId(id)
-        });
+        if (!rider) {
+          rider = await ridersCollection.findOne({ userId: id });
+        }
 
         if (!rider) {
           return res.status(404).json({
@@ -1067,7 +1401,6 @@ async function run() {
           });
         }
 
-        // Validate status
         const validStatuses = ['pending', 'active', 'inactive', 'rejected'];
         if (status && !validStatuses.includes(status)) {
           return res.status(400).json({
@@ -1076,7 +1409,6 @@ async function run() {
           });
         }
 
-        // Prepare update data
         const updateData = {
           updatedAt: new Date().toISOString()
         };
@@ -1084,12 +1416,31 @@ async function run() {
         if (status) {
           updateData.status = status;
 
-          // Set timestamps based on status change
           if (status === 'active') {
             updateData.activatedAt = new Date().toISOString();
             updateData.reviewedAt = new Date().toISOString();
-          } else if (status === 'rejected') {
+
+            await usersCollection.updateOne(
+              { email: rider.userEmail },
+              {
+                $set: {
+                  role: 'rider',
+                  updatedAt: new Date().toISOString()
+                }
+              }
+            );
+          } else if (status === 'rejected' || status === 'inactive') {
             updateData.reviewedAt = new Date().toISOString();
+
+            await usersCollection.updateOne(
+              { email: rider.userEmail },
+              {
+                $set: {
+                  role: 'user',
+                  updatedAt: new Date().toISOString()
+                }
+              }
+            );
           }
         }
 
@@ -1097,21 +1448,13 @@ async function run() {
           updateData.adminNotes = adminNotes;
         }
 
-        // Update rider
         const result = await ridersCollection.updateOne(
-          { _id: new ObjectId(id) },
+          { _id: rider._id },
           { $set: updateData }
         );
 
         if (result.modifiedCount === 1) {
-          const updatedRider = await ridersCollection.findOne({ _id: new ObjectId(id) });
-
-          console.log("✅ Rider updated:", {
-            riderId: id,
-            newStatus: status || 'no change',
-            modifiedCount: result.modifiedCount
-          });
-
+          const updatedRider = await ridersCollection.findOne({ _id: rider._id });
           res.json({
             success: true,
             message: 'Rider updated successfully',
@@ -1123,7 +1466,6 @@ async function run() {
             message: 'Failed to update rider'
           });
         }
-
       } catch (error) {
         console.error("❌ Error updating rider:", error);
         res.status(500).json({
@@ -1133,18 +1475,22 @@ async function run() {
       }
     });
 
-    // DELETE /riders/:id - Delete rider
+    // DELETE /riders/:id - Delete rider (admin only)
     app.delete('/riders/:id', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
-        const { uid, email } = req.user;
 
-        console.log("🗑️ Deleting rider:", { riderId: id, user: email });
+        let rider = null;
 
-        // Check if rider exists
-        const rider = await ridersCollection.findOne({
-          _id: new ObjectId(id)
-        });
+        try {
+          rider = await ridersCollection.findOne({ _id: new ObjectId(id) });
+        } catch (e) {
+          console.log('Not a valid ObjectId');
+        }
+
+        if (!rider) {
+          rider = await ridersCollection.findOne({ userId: id });
+        }
 
         if (!rider) {
           return res.status(404).json({
@@ -1153,18 +1499,28 @@ async function run() {
           });
         }
 
-        // Delete rider
+        const riderId = rider.userId || rider._id.toString();
+
+        const activeDeliveries = await parcelsCollection.countDocuments({
+          $or: [
+            { assignedRiderId: riderId },
+            { assignedRiderId: rider._id.toString() }
+          ],
+          status: { $in: ['assigned', 'picked-up', 'in-transit', 'out-for-delivery'] }
+        });
+
+        if (activeDeliveries > 0) {
+          return res.status(400).json({
+            success: false,
+            message: 'Cannot delete rider with active deliveries'
+          });
+        }
+
         const result = await ridersCollection.deleteOne({
-          _id: new ObjectId(id)
+          _id: rider._id
         });
 
         if (result.deletedCount === 1) {
-          console.log("✅ Rider deleted:", {
-            riderId: id,
-            name: rider.name,
-            email: rider.email
-          });
-
           res.json({
             success: true,
             message: 'Rider deleted successfully',
@@ -1180,7 +1536,6 @@ async function run() {
             message: 'Failed to delete rider'
           });
         }
-
       } catch (error) {
         console.error("❌ Error deleting rider:", error);
         res.status(500).json({
@@ -1190,14 +1545,9 @@ async function run() {
       }
     });
 
-    // GET /riders/stats - Get rider statistics
+    // GET /riders/stats - Get rider statistics (admin only)
     app.get('/riders/stats', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
-        const { uid } = req.user;
-
-        console.log("📊 Getting rider stats for user:", uid);
-
-        // Get counts by status
         const [total, pending, active, inactive, rejected] = await Promise.all([
           ridersCollection.countDocuments({}),
           ridersCollection.countDocuments({ status: 'pending' }),
@@ -1206,7 +1556,6 @@ async function run() {
           ridersCollection.countDocuments({ status: 'rejected' })
         ]);
 
-        // Get recent applications (last 7 days)
         const oneWeekAgo = new Date();
         oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
 
@@ -1214,13 +1563,14 @@ async function run() {
           appliedAt: { $gte: oneWeekAgo.toISOString() }
         });
 
-        // Get applications by region
         const regionStats = await ridersCollection.aggregate([
           { $group: { _id: "$region", count: { $sum: 1 } } },
           { $sort: { count: -1 } }
         ]).toArray();
 
-        console.log("✅ Rider stats calculated:", { total, pending, active });
+        const activeDeliveries = await parcelsCollection.countDocuments({
+          status: { $in: ['assigned', 'picked-up', 'in-transit', 'out-for-delivery'] }
+        });
 
         res.json({
           success: true,
@@ -1234,10 +1584,10 @@ async function run() {
             },
             recentApplications,
             regionStats,
+            activeDeliveries,
             calculatedAt: new Date().toISOString()
           }
         });
-
       } catch (error) {
         console.error("❌ Error getting rider stats:", error);
         res.status(500).json({
@@ -1247,19 +1597,23 @@ async function run() {
       }
     });
 
-    // PATCH /riders/:id/verify-documents - Verify rider documents
+    // PATCH /riders/:id/verify-documents - Verify rider documents (admin only)
     app.patch('/riders/:id/verify-documents', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { id } = req.params;
         const { documentsVerified, backgroundCheck } = req.body;
-        const { uid } = req.user;
 
-        console.log("📄 Verifying rider documents:", { riderId: id, documentsVerified, backgroundCheck });
+        let rider = null;
 
-        // Check if rider exists
-        const rider = await ridersCollection.findOne({
-          _id: new ObjectId(id)
-        });
+        try {
+          rider = await ridersCollection.findOne({ _id: new ObjectId(id) });
+        } catch (e) {
+          console.log('Not a valid ObjectId');
+        }
+
+        if (!rider) {
+          rider = await ridersCollection.findOne({ userId: id });
+        }
 
         if (!rider) {
           return res.status(404).json({
@@ -1280,21 +1634,13 @@ async function run() {
           updateData.backgroundCheck = backgroundCheck;
         }
 
-        // Update rider
         const result = await ridersCollection.updateOne(
-          { _id: new ObjectId(id) },
+          { _id: rider._id },
           { $set: updateData }
         );
 
         if (result.modifiedCount === 1) {
-          const updatedRider = await ridersCollection.findOne({ _id: new ObjectId(id) });
-
-          console.log("✅ Rider documents updated:", {
-            riderId: id,
-            documentsVerified: updatedRider.documentsVerified,
-            backgroundCheck: updatedRider.backgroundCheck
-          });
-
+          const updatedRider = await ridersCollection.findOne({ _id: rider._id });
           res.json({
             success: true,
             message: 'Rider documents updated successfully',
@@ -1306,7 +1652,6 @@ async function run() {
             message: 'Failed to update rider documents'
           });
         }
-
       } catch (error) {
         console.error("❌ Error verifying rider documents:", error);
         res.status(500).json({
@@ -1316,8 +1661,659 @@ async function run() {
       }
     });
 
+    // =============== PUBLIC TRACKING ENDPOINT ==================
 
-    // ===============ADMIN PANEL CODE==================
+    // GET /track/:trackingId - Public tracking endpoint (no auth required)
+    app.get('/track/:trackingId', async (req, res) => {
+      try {
+        const { trackingId } = req.params;
+
+        const parcel = await parcelsCollection.findOne({ trackingId });
+
+        if (!parcel) {
+          return res.status(404).json({
+            success: false,
+            message: 'Parcel not found'
+          });
+        }
+
+        const trackingInfo = {
+          trackingId: parcel.trackingId,
+          parcelName: parcel.parcelName,
+          status: parcel.status,
+          currentLocation: parcel.currentLocation || 'Processing Center',
+          estimatedDelivery: parcel.estimatedDelivery,
+          statusHistory: parcel.statusHistory || [],
+          senderName: parcel.senderName,
+          receiverName: parcel.receiverName,
+          receiverAddress: parcel.receiverAddress,
+          receiverDistrict: parcel.receiverDistrict,
+          timeline: [
+            { status: 'Order Placed', date: parcel.createdAt, completed: true },
+            { status: 'Payment Confirmed', date: parcel.paidAt || null, completed: !!parcel.paidAt },
+            { status: 'Assigned to Rider', date: parcel.assignedAt || null, completed: !!parcel.assignedAt },
+            { status: 'Picked Up', date: parcel.pickedUpAt || null, completed: !!parcel.pickedUpAt },
+            { status: 'In Transit', date: parcel.inTransitAt || null, completed: !!parcel.inTransitAt },
+            { status: 'Out for Delivery', date: parcel.outForDeliveryAt || null, completed: !!parcel.outForDeliveryAt },
+            { status: 'Delivered', date: parcel.deliveredAt || null, completed: !!parcel.deliveredAt }
+          ]
+        };
+
+        res.json({
+          success: true,
+          data: trackingInfo
+        });
+      } catch (error) {
+        console.error("❌ Error tracking parcel:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // GET /admin/tracking - Get all parcels with tracking info (admin only)
+    app.get('/admin/tracking', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const { status, search, district } = req.query;
+
+        let query = {};
+
+        if (status && status !== 'all') {
+          query.status = status;
+        }
+
+        if (district && district !== 'all') {
+          query.receiverDistrict = district;
+        }
+
+        if (search) {
+          query.$or = [
+            { trackingId: { $regex: search, $options: 'i' } },
+            { parcelName: { $regex: search, $options: 'i' } },
+            { receiverName: { $regex: search, $options: 'i' } }
+          ];
+        }
+
+        const parcels = await parcelsCollection.find(query)
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        const parcelsWithDetails = await Promise.all(
+          parcels.map(async (parcel) => {
+            let riderDetails = null;
+            if (parcel.assignedRiderId) {
+              const rider = await ridersCollection.findOne({
+                $or: [
+                  { userId: parcel.assignedRiderId },
+                  { _id: new ObjectId(parcel.assignedRiderId) }
+                ]
+              });
+              if (rider) {
+                riderDetails = {
+                  name: rider.name,
+                  phone: rider.phone,
+                  email: rider.email
+                };
+              }
+            }
+            return {
+              ...parcel,
+              riderDetails
+            };
+          })
+        );
+
+        res.json({
+          success: true,
+          count: parcelsWithDetails.length,
+          data: parcelsWithDetails
+        });
+      } catch (error) {
+        console.error("❌ Error fetching tracking data:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // =============== RIDER DELIVERY SYSTEM ENDPOINTS ==================
+
+    // GET /rider/deliveries/assigned - Get all assigned deliveries for rider
+    app.get('/rider/deliveries/assigned', verifyFBToken, async (req, res) => {
+      try {
+        const { uid } = req.user;
+        const { status } = req.query;
+
+        let query = {
+          assignedRiderId: uid
+        };
+
+        if (status && status !== 'all') {
+          query.status = status;
+        }
+
+        const deliveries = await parcelsCollection.find(query)
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        res.json({
+          success: true,
+          count: deliveries.length,
+          data: deliveries
+        });
+      } catch (error) {
+        console.error("❌ Error fetching assigned deliveries:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // PATCH /rider/deliveries/:id/accept - Rider accepts delivery
+    app.patch('/rider/deliveries/:id/accept', verifyFBToken, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { uid } = req.user;
+
+        const parcel = await parcelsCollection.findOne({
+          _id: new ObjectId(id),
+          assignedRiderId: uid,
+          status: 'assigned'
+        });
+
+        if (!parcel) {
+          return res.status(404).json({
+            success: false,
+            message: 'Parcel not found or not assigned to you'
+          });
+        }
+
+        const result = await parcelsCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              status: 'picked-up',
+              pickedUpAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            },
+            $push: {
+              statusHistory: {
+                status: 'picked-up',
+                timestamp: new Date().toISOString(),
+                note: 'Parcel picked up by rider',
+                updatedBy: uid
+              }
+            }
+          }
+        );
+
+        if (result.modifiedCount === 1) {
+          res.json({
+            success: true,
+            message: 'Delivery accepted successfully'
+          });
+        } else {
+          res.status(400).json({
+            success: false,
+            message: 'Failed to accept delivery'
+          });
+        }
+      } catch (error) {
+        console.error("❌ Error accepting delivery:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // PATCH /rider/deliveries/:id/start - Rider starts delivery (in transit)
+    app.patch('/rider/deliveries/:id/start', verifyFBToken, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { uid } = req.user;
+
+        const parcel = await parcelsCollection.findOne({
+          _id: new ObjectId(id),
+          assignedRiderId: uid,
+          status: 'picked-up'
+        });
+
+        if (!parcel) {
+          return res.status(404).json({
+            success: false,
+            message: 'Parcel not found or not in picked-up status'
+          });
+        }
+
+        const result = await parcelsCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              status: 'in-transit',
+              inTransitAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            },
+            $push: {
+              statusHistory: {
+                status: 'in-transit',
+                timestamp: new Date().toISOString(),
+                note: 'Parcel in transit',
+                updatedBy: uid
+              }
+            }
+          }
+        );
+
+        if (result.modifiedCount === 1) {
+          res.json({
+            success: true,
+            message: 'Delivery started successfully'
+          });
+        } else {
+          res.status(400).json({
+            success: false,
+            message: 'Failed to start delivery'
+          });
+        }
+      } catch (error) {
+        console.error("❌ Error starting delivery:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // PATCH /rider/deliveries/:id/out-for-delivery - Rider marks as out for delivery
+    app.patch('/rider/deliveries/:id/out-for-delivery', verifyFBToken, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { uid } = req.user;
+
+        const parcel = await parcelsCollection.findOne({
+          _id: new ObjectId(id),
+          assignedRiderId: uid,
+          status: 'in-transit'
+        });
+
+        if (!parcel) {
+          return res.status(404).json({
+            success: false,
+            message: 'Parcel not found or not in transit'
+          });
+        }
+
+        const result = await parcelsCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              status: 'out-for-delivery',
+              outForDeliveryAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            },
+            $push: {
+              statusHistory: {
+                status: 'out-for-delivery',
+                timestamp: new Date().toISOString(),
+                note: 'Parcel out for delivery',
+                updatedBy: uid
+              }
+            }
+          }
+        );
+
+        if (result.modifiedCount === 1) {
+          res.json({
+            success: true,
+            message: 'Parcel marked as out for delivery'
+          });
+        } else {
+          res.status(400).json({
+            success: false,
+            message: 'Failed to update status'
+          });
+        }
+      } catch (error) {
+        console.error("❌ Error updating delivery status:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // PATCH /rider/deliveries/:id/complete - Rider completes delivery
+    app.patch('/rider/deliveries/:id/complete', verifyFBToken, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { uid } = req.user;
+        const { deliveredTo, deliveryNotes, hasPhotoProof } = req.body;
+
+        const parcel = await parcelsCollection.findOne({
+          _id: new ObjectId(id),
+          assignedRiderId: uid,
+          status: 'out-for-delivery'
+        });
+
+        if (!parcel) {
+          return res.status(404).json({
+            success: false,
+            message: 'Parcel not found or not out for delivery'
+          });
+        }
+
+        const result = await parcelsCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              status: 'delivered',
+              deliveredAt: new Date().toISOString(),
+              deliveredTo: deliveredTo,
+              deliveryNotes: deliveryNotes,
+              hasPhotoProof: hasPhotoProof,
+              deliveryFee: 10,
+              updatedAt: new Date().toISOString()
+            },
+            $push: {
+              statusHistory: {
+                status: 'delivered',
+                timestamp: new Date().toISOString(),
+                note: `Parcel delivered to ${deliveredTo}`,
+                updatedBy: uid
+              }
+            }
+          }
+        );
+
+        if (result.modifiedCount === 1) {
+          res.json({
+            success: true,
+            message: 'Delivery completed successfully'
+          });
+        } else {
+          res.status(400).json({
+            success: false,
+            message: 'Failed to complete delivery'
+          });
+        }
+      } catch (error) {
+        console.error("❌ Error completing delivery:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // ==================== RIDER EARNINGS ENDPOINTS ====================
+
+    // GET /rider/earnings/summary - Get rider earnings summary
+    app.get('/rider/earnings/summary', verifyFBToken, async (req, res) => {
+      try {
+        const { riderId } = req.query;
+
+        if (!riderId) {
+          return res.status(400).json({
+            success: false,
+            message: 'riderId is required'
+          });
+        }
+
+        const deliveries = await parcelsCollection.find({
+          assignedRiderId: riderId,
+          status: 'delivered'
+        }).toArray();
+
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        const todayDeliveries = deliveries.filter(d =>
+          new Date(d.deliveredAt) >= today
+        );
+
+        const todayEarnings = todayDeliveries.reduce((sum, d) =>
+          sum + (d.deliveryFee || 10), 0
+        );
+
+        const totalEarnings = deliveries.reduce((sum, d) =>
+          sum + (d.deliveryFee || 10), 0
+        );
+
+        const pendingDeliveries = await parcelsCollection.find({
+          assignedRiderId: riderId,
+          status: { $in: ['assigned', 'picked-up', 'in-transit', 'out-for-delivery'] }
+        }).toArray();
+
+        const pendingEarnings = pendingDeliveries.reduce((sum, d) =>
+          sum + (d.deliveryFee || 10), 0
+        );
+
+        const withdrawnAmount = 0;
+
+        res.json({
+          success: true,
+          data: {
+            today: todayEarnings,
+            total: totalEarnings,
+            pending: pendingEarnings,
+            availableBalance: totalEarnings - withdrawnAmount,
+            deliveryCount: deliveries.length,
+            weeklyDeliveries: deliveries.filter(d => {
+              const weekAgo = new Date();
+              weekAgo.setDate(weekAgo.getDate() - 7);
+              return new Date(d.deliveredAt) >= weekAgo;
+            }).length
+          }
+        });
+      } catch (error) {
+        console.error('❌ Error fetching earnings summary:', error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // GET /rider/earnings - Get detailed earnings with period filter
+    app.get('/rider/earnings', verifyFBToken, async (req, res) => {
+      try {
+        const { riderId, period } = req.query;
+
+        if (!riderId) {
+          return res.status(400).json({
+            success: false,
+            message: 'riderId is required'
+          });
+        }
+
+        const now = new Date();
+        let startDate;
+
+        if (period === 'week') {
+          startDate = new Date(now.setDate(now.getDate() - 7));
+        } else if (period === 'month') {
+          startDate = new Date(now.setMonth(now.getMonth() - 1));
+        } else if (period === 'year') {
+          startDate = new Date(now.setFullYear(now.getFullYear() - 1));
+        } else {
+          startDate = new Date(0);
+        }
+
+        const allDeliveries = await parcelsCollection.find({
+          assignedRiderId: riderId,
+          status: 'delivered'
+        }).toArray();
+
+        const periodDeliveries = allDeliveries.filter(d =>
+          new Date(d.deliveredAt) >= startDate
+        );
+
+        const periodTotal = periodDeliveries.reduce((sum, d) =>
+          sum + (d.deliveryFee || 10), 0
+        );
+
+        const total = allDeliveries.reduce((sum, d) =>
+          sum + (d.deliveryFee || 10), 0
+        );
+
+        const pendingDeliveries = await parcelsCollection.find({
+          assignedRiderId: riderId,
+          status: { $in: ['assigned', 'picked-up', 'in-transit', 'out-for-delivery'] }
+        }).toArray();
+
+        const pending = pendingDeliveries.reduce((sum, d) =>
+          sum + (d.deliveryFee || 10), 0
+        );
+
+        const withdrawn = 0;
+
+        res.json({
+          success: true,
+          data: {
+            total,
+            periodTotal,
+            pending,
+            withdrawn,
+            availableBalance: total - withdrawn,
+            deliveryCount: periodDeliveries.length,
+            averagePerDelivery: periodDeliveries.length ?
+              (periodTotal / periodDeliveries.length).toFixed(2) : 0,
+            weeklyDeliveries: allDeliveries.filter(d => {
+              const weekAgo = new Date();
+              weekAgo.setDate(weekAgo.getDate() - 7);
+              return new Date(d.deliveredAt) >= weekAgo;
+            }).length
+          }
+        });
+      } catch (error) {
+        console.error('❌ Error fetching earnings:', error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // GET /rider/transactions - Get rider transaction history
+    app.get('/rider/transactions', verifyFBToken, async (req, res) => {
+      try {
+        const { riderId } = req.query;
+
+        if (!riderId) {
+          return res.status(400).json({
+            success: false,
+            message: 'riderId is required'
+          });
+        }
+
+        const deliveries = await parcelsCollection.find({
+          assignedRiderId: riderId,
+          status: 'delivered'
+        }).sort({ deliveredAt: -1 }).toArray();
+
+        const earningTransactions = deliveries.map(d => ({
+          _id: d._id,
+          type: 'earning',
+          description: `Delivery - ${d.parcelName}`,
+          amount: d.deliveryFee || 10,
+          status: 'completed',
+          createdAt: d.deliveredAt,
+          reference: d.trackingId
+        }));
+
+        res.json({
+          success: true,
+          data: earningTransactions
+        });
+      } catch (error) {
+        console.error('❌ Error fetching transactions:', error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // POST /rider/cashout - Request cashout
+    app.post('/rider/cashout', verifyFBToken, async (req, res) => {
+      try {
+        const { riderId, amount, method, account } = req.body;
+
+        if (!riderId || !amount || !method || !account) {
+          return res.status(400).json({
+            success: false,
+            message: 'Missing required fields'
+          });
+        }
+
+        const deliveries = await parcelsCollection.find({
+          assignedRiderId: riderId,
+          status: 'delivered'
+        }).toArray();
+
+        const totalEarnings = deliveries.reduce((sum, d) =>
+          sum + (d.deliveryFee || 10), 0
+        );
+
+        if (amount > totalEarnings) {
+          return res.status(400).json({
+            success: false,
+            message: 'Insufficient balance'
+          });
+        }
+
+        res.json({
+          success: true,
+          message: 'Cashout request submitted successfully',
+          data: {
+            requestId: new ObjectId().toString(),
+            amount,
+            method,
+            account,
+            status: 'pending',
+            createdAt: new Date().toISOString()
+          }
+        });
+      } catch (error) {
+        console.error('❌ Error processing cashout:', error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
+
+    // =============== ADMIN USER MANAGEMENT ==================
+
+    // GET /users/profile - Get current user's profile
+    app.get('/users/profile', verifyFBToken, async (req, res) => {
+      try {
+        const { email } = req.user;
+        const user = await usersCollection.findOne({ email });
+
+        if (!user) {
+          return res.status(404).json({
+            success: false,
+            message: 'User not found'
+          });
+        }
+
+        res.json({
+          success: true,
+          data: user
+        });
+      } catch (error) {
+        console.error("❌ Error fetching user profile:", error);
+        res.status(500).json({
+          success: false,
+          error: error.message
+        });
+      }
+    });
 
     // Get user role
     app.get('/users/role', verifyFBToken, async (req, res) => {
@@ -1331,7 +2327,6 @@ async function run() {
     });
 
     // Get all users (admin only)
-    // Get all users (admin only) - Updated to search both name and email
     app.get('/users', verifyFBToken, verifyAdmin, async (req, res) => {
       try {
         const { search } = req.query;
@@ -1386,9 +2381,13 @@ async function run() {
           ridersCollection.countDocuments({ status: 'rejected' })
         ]);
 
-        // Calculate total revenue from payment history
         const paymentHistory = await paymentHistoryCollection.find({}).toArray();
         const totalRevenue = paymentHistory.reduce((sum, payment) => sum + (payment.amount || 0), 0);
+
+        const today = new Date().toISOString().split('T')[0];
+        const todayParcels = await parcelsCollection.countDocuments({
+          createdAt: { $regex: today }
+        });
 
         res.json({
           success: true,
@@ -1400,8 +2399,55 @@ async function run() {
             pendingRiders,
             activeRiders,
             inactiveRiders,
-            rejectedRiders
+            rejectedRiders,
+            todayParcels
           }
+        });
+      } catch (error) {
+        res.status(500).json({ error: error.message });
+      }
+    });
+
+    // =============== DEBUG ENDPOINT FOR RIDER LOOKUP ==================
+    app.get('/debug/rider/:id', verifyFBToken, verifyAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+
+        let rider = null;
+        try {
+          rider = await ridersCollection.findOne({ _id: new ObjectId(id) });
+        } catch (e) {
+          console.log('Not a valid ObjectId');
+        }
+
+        if (!rider) {
+          rider = await ridersCollection.findOne({ userId: id });
+        }
+
+        if (!rider) {
+          const allRiders = await ridersCollection.find({}).toArray();
+          rider = allRiders.find(r =>
+            r._id.toString() === id ||
+            r.userId === id ||
+            r.userId?.toString() === id
+          );
+        }
+
+        const allRiders = await ridersCollection.find({}).toArray();
+        const riderIds = allRiders.map(r => ({
+          _id: r._id.toString(),
+          userId: r.userId,
+          name: r.name,
+          email: r.email,
+          status: r.status
+        }));
+
+        res.json({
+          success: true,
+          searchId: id,
+          riderFound: rider ? true : false,
+          rider: rider,
+          allRiderIds: riderIds
         });
       } catch (error) {
         res.status(500).json({ error: error.message });
